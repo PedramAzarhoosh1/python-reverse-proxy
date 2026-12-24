@@ -1,3 +1,4 @@
+import json
 import os
 from html import escape
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -6,10 +7,12 @@ from urllib.request import urlopen
 
 
 class FixtureHandler(BaseHTTPRequestHandler):
-    def send_body(self, status, content_type, body):
+    def send_body(self, status, content_type, body, extra_headers=()):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
+        for name, value in extra_headers:
+            self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
@@ -47,6 +50,22 @@ class FrontendHandler(FixtureHandler):
         self.send_body(201, "application/octet-stream", body)
 
     def do_GET(self):
+        if self.path == "/headers":
+            body = json.dumps(
+                {
+                    "host": self.headers.get("Host"),
+                    "x_forwarded_for": self.headers.get("X-Forwarded-For"),
+                    "x_test": self.headers.get("X-Test"),
+                }
+            ).encode("utf-8")
+            self.send_body(
+                200,
+                "application/json",
+                body,
+                extra_headers=(("Connection", "X-Test"), ("X-Test", "response")),
+            )
+            return
+
         try:
             with urlopen(self.server.backend_url, timeout=3) as response:
                 message = response.read().decode("utf-8")

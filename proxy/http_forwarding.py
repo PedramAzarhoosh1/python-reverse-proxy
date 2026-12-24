@@ -1,3 +1,5 @@
+from __future__ import annotations
+
 import asyncio
 import re
 from dataclasses import dataclass
@@ -7,6 +9,8 @@ IO_TIMEOUT = 5
 BUFFER_SIZE = 64 * 1024
 HTTP_VERSIONS = (b"HTTP/1.0", b"HTTP/1.1")
 TOKEN = re.compile(rb"[!#$%&'*+.^_`|~0-9A-Za-z-]+")
+DNS_LABEL = re.compile(rb"[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?")
+INVALID_TARGET = re.compile(rb"[\x00-\x20\x7f]")
 INVALID_VALUE = re.compile(rb"[\x00-\x08\x0a-\x1f\x7f]")
 IO_ERRORS = (OSError, EOFError, asyncio.TimeoutError, asyncio.LimitOverrunError)
 MESSAGE_ERRORS = (ValueError,) + IO_ERRORS
@@ -28,6 +32,28 @@ class ExpectationFailed(ValueError):
     pass
 
 
+def normalize_hostname(host):
+    hostname = host.lower().removesuffix(b".")
+    if len(hostname) > 253 or not all(DNS_LABEL.fullmatch(label) for label in hostname.split(b".")):
+        raise ValueError("invalid hostname")
+    return hostname
+
+
+@dataclass(frozen=True)
+class Route:
+    host: bytes
+    path: bytes
+    method: bytes | None
+    upstream: tuple[str, int]
+
+    def matches(self, host, path, method):
+        return (
+            self.host == host
+            and (self.method is None or self.method == method)
+            and (self.path == b"/" or path == self.path or path.startswith(self.path + b"/"))
+        )
+
+
 @dataclass
 class MessageHead:
     start_line: bytes
@@ -44,7 +70,7 @@ class MessageHead:
             raise ValueError("invalid Content-Length")
         return int(lengths[0])
 
-    def encode_for_relay(self):
+    def encode_for_relay(self, replacements=()):
         excluded = CONNECTION_HEADERS | {
             token.strip().lower()
             for value in self.values(b"connection")
@@ -53,10 +79,12 @@ class MessageHead:
         # A connection option must not remove the fields used for framing or routing.
         if excluded.intersection({b"content-length", b"host"}):
             raise ValueError("invalid Connection option")
+        excluded.update(name.lower() for name, _ in replacements)
         lines = [self.start_line]
         lines.extend(
             name + b": " + value for name, value in self.headers if name.lower() not in excluded
         )
+        lines.extend(name + b": " + value for name, value in replacements)
         lines.extend([b"Connection: close", b"", b""])
         return b"\r\n".join(lines)
 
@@ -81,12 +109,18 @@ def request_details(head):
         raise UnsupportedRequest
     if head.values(b"expect"):
         raise ExpectationFailed
-    if not target.startswith(b"/") or re.search(rb"[\x00-\x20\x7f]", target):
+    if not target.startswith(b"/") or INVALID_TARGET.search(target) or b"#" in target:
         raise ValueError("invalid request target")
     hosts = head.values(b"host")
     if len(hosts) > 1 or (version == b"HTTP/1.1" and (not hosts or not hosts[0])):
         raise ValueError("invalid Host header")
-    return method, head.body_length() or 0
+    host = None
+    if hosts:
+        hostname, separator, port = hosts[0].partition(b":")
+        if separator and (not port.isdigit() or not 1 <= int(port) <= 65535):
+            raise ValueError("invalid Host port")
+        host = normalize_hostname(hostname)
+    return host, target.partition(b"?")[0], method, head.body_length() or 0
 
 
 def response_length(head, method):
@@ -129,11 +163,23 @@ async def send_error(writer, status):
     await write_bytes(writer, head.encode_for_relay() + body)
 
 
-async def forward_request(reader, writer, upstream):
+async def forward_request(reader, writer, routes):
     try:
         request = await read_head(reader)
-        method, length = request_details(request)
-        request_bytes = request.encode_for_relay()
+        host, path, method, length = request_details(request)
+        route = next((route for route in routes if route.matches(host, path, method)), None)
+        if route is None:
+            await send_error(writer, b"404 Not Found")
+            return
+
+        upstream_host, upstream_port = route.upstream
+        client_ip = writer.get_extra_info("peername")[0]
+        request_bytes = request.encode_for_relay(
+            (
+                (b"Host", f"{upstream_host}:{upstream_port}".encode("ascii")),
+                (b"X-Forwarded-For", client_ip.encode("ascii")),
+            )
+        )
     except UnsupportedRequest:
         await send_error(writer, b"501 Not Implemented")
         return
@@ -146,7 +192,7 @@ async def forward_request(reader, writer, upstream):
 
     try:
         upstream_reader, upstream_writer = await asyncio.wait_for(
-            asyncio.open_connection(*upstream), IO_TIMEOUT
+            asyncio.open_connection(*route.upstream), IO_TIMEOUT
         )
     except (OSError, asyncio.TimeoutError):
         await send_error(writer, b"502 Bad Gateway")
@@ -173,9 +219,9 @@ async def forward_request(reader, writer, upstream):
         upstream_writer.close()
 
 
-async def handle_http(reader, writer, upstream):
+async def handle_http(reader, writer, routes):
     try:
-        await forward_request(reader, writer, upstream)
+        await forward_request(reader, writer, routes)
     except IO_ERRORS:
         # If a response has begun, close the connection on a transfer error.
         pass
