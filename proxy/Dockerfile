@@ -1,3 +1,4 @@
 FROM python:3.12-slim-bookworm
 WORKDIR /app
-CMD ["sleep", "infinity"]
+COPY main.py .
+CMD ["python", "-u", "main.py", "/etc/reverse-proxy/config.json"]

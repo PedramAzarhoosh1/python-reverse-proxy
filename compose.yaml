@@ -11,6 +11,8 @@ services:
 
   proxy:
     build: ./proxy
+    volumes:
+      - ./config:/etc/reverse-proxy:ro
     networks:
       default:
         aliases:
