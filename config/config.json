@@ -3,6 +3,7 @@
     "http": {"host": "0.0.0.0", "port": 8080},
     "ssh": {"host": "0.0.0.0", "port": 2222}
   },
+  "ssh_upstream": {"host": "ssh-backend", "port": 22},
   "http_routes": [
     {"host": "catalog.test", "path": "/catalog", "upstream": {"host": "frontend-a", "port": 8000}},
     {

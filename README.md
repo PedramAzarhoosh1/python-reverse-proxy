@@ -32,8 +32,7 @@ The expected hostname is `ssh-backend`. Stop the lab with `docker compose down`.
 ## Phase 1 · Step 2
 
 The proxy reads its bind addresses and ports from `config/config.json` at
-startup. The SSH listener accepts and closes connections until the TCP relay
-is implemented.
+startup.
 
 With the Step 1 lab running, rebuild the proxy and test its HTTP listener.
 
@@ -143,3 +142,25 @@ across routes by the client's socket IP. Fixed windows are measured from proxy
 startup, and a `429` includes the remaining seconds in `Retry-After`.
 
 Restore `"rate_limit": null` and restart the proxy after the test.
+
+## Phase 1 · Step 6
+
+The TCP listener on port `2222` connects each session to `ssh_upstream`,
+which points to `ssh-backend:22`. The client and SSH server authenticate
+directly through the relay.
+
+```bash
+docker compose up --build --wait --wait-timeout 30
+docker compose exec -T client-a ssh -o StrictHostKeyChecking=accept-new \
+  -i /lab-ssh/id_ed25519 -p 2222 lab@proxy hostname
+```
+
+Expect `ssh-backend`. To test concurrency, run the SSH command again without
+`hostname` or `-T` and leave the shell open. In a second terminal, run:
+
+```bash
+docker compose exec -T client-b curl -fsS http://catalog.test:8080/catalog
+```
+
+Expect the Frontend A page while SSH is still open, then type `exit` in the
+SSH session.

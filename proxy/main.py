@@ -7,6 +7,7 @@ from functools import partial
 from pathlib import Path
 
 from http_forwarding import INVALID_TARGET, TOKEN, Route, handle_http, normalize_hostname
+from tcp_forwarding import relay_tcp
 from traffic import FixedWindowRateLimiter, RoundRobin
 
 
@@ -115,22 +116,18 @@ def load_config(config_path):
     }
     routes = load_routes(config.get("http_routes"))
     rate_limiter = load_rate_limiter(config.get("rate_limit"))
-    return addresses, routes, rate_limiter
+    ssh_upstream = parse_address(config.get("ssh_upstream"), "ssh_upstream")
+    return addresses, routes, rate_limiter, ssh_upstream
 
 
-async def handle_ssh(_reader, writer):
-    # Step 2 binds the port. The TCP relay will replace this handler.
-    writer.close()
-
-
-async def serve(addresses, routes, rate_limiter):
+async def serve(addresses, routes, rate_limiter, ssh_upstream):
     shutdown = asyncio.Event()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, shutdown.set)
 
     async with AsyncExitStack() as stack:
         handlers = {
             "http": partial(handle_http, routes=routes, rate_limiter=rate_limiter),
-            "ssh": handle_ssh,
+            "ssh": partial(relay_tcp, upstream=ssh_upstream),
         }
         servers = []
         for protocol, handler in handlers.items():
