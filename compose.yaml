@@ -1,0 +1,63 @@
+services:
+  client-a:
+    build: ./services/client
+    volumes:
+      - ssh-client-key:/lab-ssh:ro
+
+  client-b:
+    build: ./services/client
+    volumes:
+      - ssh-client-key:/lab-ssh:ro
+
+  proxy:
+    build: ./proxy
+    networks:
+      default:
+        aliases:
+          - catalog.test
+          - preview.test
+
+  frontend-a:
+    build: ./services/http
+    environment:
+      ROLE: frontend
+      FRONTEND_NAME: Frontend A
+      BACKEND_URL: http://backend:8000/data
+    healthcheck: &frontend-healthcheck
+      test:
+        - CMD
+        - python
+        - -c
+        - "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/', timeout=1).close()"
+      interval: 1s
+      timeout: 2s
+      retries: 12
+
+  frontend-b:
+    build: ./services/http
+    environment:
+      ROLE: frontend
+      FRONTEND_NAME: Frontend B
+      BACKEND_URL: http://backend:8000/data
+    healthcheck: *frontend-healthcheck
+
+  backend:
+    build: ./services/http
+    environment:
+      ROLE: backend
+    healthcheck:
+      <<: *frontend-healthcheck
+      test:
+        - CMD
+        - python
+        - -c
+        - "from urllib.request import urlopen; urlopen('http://127.0.0.1:8000/data', timeout=1).close()"
+
+  ssh-backend:
+    build: ./services/ssh
+    hostname: ssh-backend
+    volumes:
+      - ssh-client-key:/lab-ssh
+
+volumes:
+  ssh-client-key:
