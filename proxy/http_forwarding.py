@@ -4,6 +4,8 @@ import asyncio
 import re
 from dataclasses import dataclass
 
+from traffic import RoundRobin
+
 
 IO_TIMEOUT = 5
 BUFFER_SIZE = 64 * 1024
@@ -44,7 +46,7 @@ class Route:
     host: bytes
     path: bytes
     method: bytes | None
-    upstream: tuple[str, int]
+    pool: RoundRobin
 
     def matches(self, host, path, method):
         return (
@@ -154,16 +156,20 @@ async def relay_body(reader, writer, remaining):
             remaining -= len(chunk)
 
 
-async def send_error(writer, status):
+async def send_error(writer, status, extra_headers=()):
     body = status + b"\n"
     head = MessageHead(
         b"HTTP/1.1 " + status,
-        [(b"Content-Type", b"text/plain"), (b"Content-Length", str(len(body)).encode("ascii"))],
+        [
+            (b"Content-Type", b"text/plain"),
+            (b"Content-Length", str(len(body)).encode("ascii")),
+            *extra_headers,
+        ],
     )
     await write_bytes(writer, head.encode_for_relay() + body)
 
 
-async def forward_request(reader, writer, routes):
+async def forward_request(reader, writer, routes, rate_limiter):
     try:
         request = await read_head(reader)
         host, path, method, length = request_details(request)
@@ -172,8 +178,18 @@ async def forward_request(reader, writer, routes):
             await send_error(writer, b"404 Not Found")
             return
 
-        upstream_host, upstream_port = route.upstream
         client_ip = writer.get_extra_info("peername")[0]
+        if rate_limiter is not None:
+            retry_after = rate_limiter.admit(client_ip)
+            if retry_after is not None:
+                await send_error(
+                    writer,
+                    b"429 Too Many Requests",
+                    extra_headers=((b"Retry-After", str(retry_after).encode("ascii")),),
+                )
+                return
+
+        upstream_host, upstream_port = route.pool.pick()
         request_bytes = request.encode_for_relay(
             (
                 (b"Host", f"{upstream_host}:{upstream_port}".encode("ascii")),
@@ -192,7 +208,7 @@ async def forward_request(reader, writer, routes):
 
     try:
         upstream_reader, upstream_writer = await asyncio.wait_for(
-            asyncio.open_connection(*route.upstream), IO_TIMEOUT
+            asyncio.open_connection(upstream_host, upstream_port), IO_TIMEOUT
         )
     except (OSError, asyncio.TimeoutError):
         await send_error(writer, b"502 Bad Gateway")
@@ -219,9 +235,9 @@ async def forward_request(reader, writer, routes):
         upstream_writer.close()
 
 
-async def handle_http(reader, writer, routes):
+async def handle_http(reader, writer, routes, rate_limiter):
     try:
-        await forward_request(reader, writer, routes)
+        await forward_request(reader, writer, routes, rate_limiter)
     except IO_ERRORS:
         # If a response has begun, close the connection on a transfer error.
         pass

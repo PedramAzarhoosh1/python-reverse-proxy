@@ -7,6 +7,7 @@ from functools import partial
 from pathlib import Path
 
 from http_forwarding import INVALID_TARGET, TOKEN, Route, handle_http, normalize_hostname
+from traffic import FixedWindowRateLimiter, RoundRobin
 
 
 def parse_address(value, name):
@@ -20,6 +21,22 @@ def parse_address(value, name):
     if type(port) is not int or not 1 <= port <= 65535:
         raise ValueError(f"{name}.port must be an integer from 1 to 65535")
     return host, port
+
+
+def load_upstream_pool(route, name):
+    if "upstreams" in route:
+        upstreams = route["upstreams"]
+        if "upstream" in route or not isinstance(upstreams, list) or not upstreams:
+            raise ValueError(f"{name} must specify either upstream or a non-empty upstreams list")
+    else:
+        upstreams = [route.get("upstream")]
+
+    addresses = []
+    for index, upstream in enumerate(upstreams):
+        address = parse_address(upstream, f"{name} upstream {index + 1}")
+        normalize_hostname(address[0].encode("ascii"))
+        addresses.append(address)
+    return RoundRobin(addresses)
 
 
 def load_routes(values):
@@ -54,13 +71,11 @@ def load_routes(values):
         ):
             raise ValueError(f"{name}.method must be an HTTP method")
 
-        upstream = parse_address(value.get("upstream"), f"{name}.upstream")
-        normalize_hostname(upstream[0].encode("ascii"))
         route = Route(
             normalize_hostname(host.encode("ascii")),
             path.rstrip("/").encode("ascii") or b"/",
             method.encode("ascii") if method is not None else None,
-            upstream,
+            load_upstream_pool(value, name),
         )
         key = (route.host, route.path, route.method)
         if key in seen:
@@ -69,6 +84,21 @@ def load_routes(values):
         routes.append(route)
 
     return sorted(routes, key=lambda route: (len(route.path), route.method is not None), reverse=True)
+
+
+def load_rate_limiter(value):
+    if value is None:
+        return None
+    if not isinstance(value, dict):
+        raise ValueError("rate_limit must be an object or null")
+
+    requests = value.get("requests")
+    window_seconds = value.get("window_seconds")
+    if type(requests) is not int or requests < 1:
+        raise ValueError("rate_limit.requests must be a positive integer")
+    if type(window_seconds) is not int or window_seconds < 1:
+        raise ValueError("rate_limit.window_seconds must be a positive integer")
+    return FixedWindowRateLimiter(requests, window_seconds)
 
 
 def load_config(config_path):
@@ -83,7 +113,9 @@ def load_config(config_path):
         protocol: parse_address(listeners.get(protocol), f"listeners.{protocol}")
         for protocol in ("http", "ssh")
     }
-    return addresses, load_routes(config.get("http_routes"))
+    routes = load_routes(config.get("http_routes"))
+    rate_limiter = load_rate_limiter(config.get("rate_limit"))
+    return addresses, routes, rate_limiter
 
 
 async def handle_ssh(_reader, writer):
@@ -91,12 +123,15 @@ async def handle_ssh(_reader, writer):
     writer.close()
 
 
-async def serve(addresses, routes):
+async def serve(addresses, routes, rate_limiter):
     shutdown = asyncio.Event()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, shutdown.set)
 
     async with AsyncExitStack() as stack:
-        handlers = {"http": partial(handle_http, routes=routes), "ssh": handle_ssh}
+        handlers = {
+            "http": partial(handle_http, routes=routes, rate_limiter=rate_limiter),
+            "ssh": handle_ssh,
+        }
         servers = []
         for protocol, handler in handlers.items():
             host, port = addresses[protocol]

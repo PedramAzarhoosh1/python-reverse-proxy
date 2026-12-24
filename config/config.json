@@ -5,9 +5,15 @@
   },
   "http_routes": [
     {"host": "catalog.test", "path": "/catalog", "upstream": {"host": "frontend-a", "port": 8000}},
+    {
+      "host": "catalog.test",
+      "path": "/balanced",
+      "upstreams": [{"host": "frontend-a", "port": 8000}, {"host": "frontend-b", "port": 8000}]
+    },
     {"host": "preview.test", "path": "/catalog", "upstream": {"host": "frontend-b", "port": 8000}},
     {"host": "catalog.test", "path": "/preview", "upstream": {"host": "frontend-b", "port": 8000}},
     {"host": "catalog.test", "path": "/echo", "method": "POST", "upstream": {"host": "frontend-a", "port": 8000}},
     {"host": "catalog.test", "path": "/headers", "upstream": {"host": "frontend-a", "port": 8000}}
-  ]
+  ],
+  "rate_limit": null
 }

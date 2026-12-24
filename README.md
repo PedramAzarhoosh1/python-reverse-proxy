@@ -99,3 +99,47 @@ docker compose exec -T client-a curl -fsSi \
 Expect JSON with `host` set to `frontend-a:8000`, `x_forwarded_for` set to the
 client container's IP, and `x_test` set to `null`. The response headers omit
 `X-Test` and include `Connection: close` for the proxy's own connection.
+
+## Phase 1 · Step 5
+
+A route with an `upstreams` list selects destinations in order, wraps back to
+the first, and keeps its position independently of other routes. Routes with a
+single `upstream` keep their configured destination.
+
+With `rate_limit` set to `null`, run the balancing test.
+
+```bash
+docker compose up --build --wait --wait-timeout 30
+for i in 1 2 3 4; do
+  docker compose exec -T client-a curl -fsS http://catalog.test:8080/balanced
+  printf '\n'
+done
+```
+
+Expect Frontend A, Frontend B, Frontend A, Frontend B with a freshly started
+proxy. If requests already used that pool, the sequence may start at Frontend B
+and still alternate.
+
+For the limiter test, set `"rate_limit": {"requests": 3, "window_seconds": 60}`
+in `config/config.json`. Restart the proxy and run the requests below in one
+block. The first request waits for the listener on an unmatched path, which
+doesn't consume the quota.
+
+```bash
+docker compose restart proxy
+docker compose exec -T client-a curl -sS --retry 5 --retry-connrefused \
+  -o /dev/null http://catalog.test:8080/_wait
+for i in 1 2 3 4; do
+  docker compose exec -T client-a curl -sS -o /dev/null -w '%{http_code}\n' http://catalog.test:8080/catalog
+done
+docker compose exec -T client-b curl -sS -o /dev/null -w '%{http_code}\n' http://catalog.test:8080/catalog
+sleep 60
+docker compose exec -T client-a curl -sS -o /dev/null -w '%{http_code}\n' http://catalog.test:8080/catalog
+```
+
+Expect `200, 200, 200, 429` from client A, then `200` from client B and `200`
+from client A after the window resets. The limiter counts matched requests
+across routes by the client's socket IP. Fixed windows are measured from proxy
+startup, and a `429` includes the remaining seconds in `Retry-After`.
+
+Restore `"rate_limit": null` and restart the proxy after the test.
