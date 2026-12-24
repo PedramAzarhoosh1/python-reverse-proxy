@@ -16,8 +16,8 @@ docker compose exec -T client-b curl -fsS http://frontend-b:8000/catalog
 
 Compose waits for the HTTP health checks. Each frontend check also makes a
 request to the shared backend. Both responses include
-`Hello from the shared backend` and identify their own frontend. The requests
-go directly to the frontends until HTTP forwarding is implemented.
+`Hello from the shared backend` and identify their own frontend. These commands
+check each frontend directly.
 
 To check the SSH server directly, use the lab key generated into a Docker
 volume when the SSH service starts.
@@ -32,8 +32,8 @@ The expected hostname is `ssh-backend`. Stop the lab with `docker compose down`.
 ## Phase 1 · Step 2
 
 The proxy reads its bind addresses and ports from `config/config.json` at
-startup. The HTTP handler returns a temporary readiness response, and the SSH
-listener accepts and closes connections until the TCP relay is implemented.
+startup. The SSH listener accepts and closes connections until the TCP relay
+is implemented.
 
 With the Step 1 lab running, rebuild the proxy and test its HTTP listener.
 
@@ -43,8 +43,8 @@ docker compose exec -T client-a curl -fsS --retry 5 --retry-connrefused http://c
 docker compose logs proxy
 ```
 
-Expect `Proxy HTTP listener is ready`. The logs show the HTTP and SSH listener
-addresses. To test a configuration-only change, edit the HTTP port in
+Expect the Frontend A page. The logs show the HTTP and SSH listener addresses.
+To test a configuration-only change, edit the HTTP port in
 `config/config.json` from `8080` to `8088`, then run:
 
 ```bash
@@ -53,3 +53,20 @@ docker compose exec -T client-a curl -fsS --retry 5 --retry-connrefused http://c
 ```
 
 Restore port `8080` and restart the proxy again after the check.
+
+## Phase 1 · Step 3
+
+The proxy forwards one HTTP request per connection to the address in
+`http_upstream`. Requests with bodies use `Content-Length`. Response bodies
+stream according to their length or until the upstream closes its connection.
+Chunked transfer encoding and protocol upgrades are outside this milestone.
+
+```bash
+docker compose up --build --wait --wait-timeout 30
+docker compose exec -T client-a curl -fsS --retry 5 --retry-connrefused http://catalog.test:8080/catalog
+docker compose exec -T client-a curl -fsSi --data-binary 'phase 1 body check' http://catalog.test:8080/echo
+```
+
+The GET returns the Frontend A page and the shared-backend message. The POST
+returns status `201`, `Content-Type: application/octet-stream`,
+`Content-Length: 18`, and the exact body `phase 1 body check`.

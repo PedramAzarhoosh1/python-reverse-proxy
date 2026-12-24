@@ -3,10 +3,26 @@ import asyncio
 import json
 import signal
 from contextlib import AsyncExitStack
+from functools import partial
 from pathlib import Path
 
+from http_forwarding import handle_http
 
-def load_listeners(config_path):
+
+def parse_address(value, name):
+    if not isinstance(value, dict):
+        raise ValueError(f"{name} must be an object")
+
+    host = value.get("host")
+    port = value.get("port")
+    if not isinstance(host, str) or not host.strip():
+        raise ValueError(f"{name}.host must be a non-empty string")
+    if type(port) is not int or not 1 <= port <= 65535:
+        raise ValueError(f"{name}.port must be an integer from 1 to 65535")
+    return host, port
+
+
+def load_config(config_path):
     with config_path.open(encoding="utf-8") as config_file:
         config = json.load(config_file)
 
@@ -14,41 +30,12 @@ def load_listeners(config_path):
     if not isinstance(listeners, dict):
         raise ValueError("configuration must contain a listeners object")
 
-    addresses = {}
-    for protocol in ("http", "ssh"):
-        listener = listeners.get(protocol)
-        if not isinstance(listener, dict):
-            raise ValueError(f"listeners.{protocol} must be an object")
-
-        host = listener.get("host")
-        port = listener.get("port")
-        if not isinstance(host, str) or not host.strip():
-            raise ValueError(f"listeners.{protocol}.host must be a non-empty string")
-        if type(port) is not int or not 1 <= port <= 65535:
-            raise ValueError(f"listeners.{protocol}.port must be an integer from 1 to 65535")
-
-        addresses[protocol] = (host, port)
-
-    return addresses
-
-
-async def handle_http(reader, writer):
-    try:
-        await asyncio.wait_for(reader.readuntil(b"\r\n\r\n"), timeout=5)
-        body = b"Proxy HTTP listener is ready\n"
-        headers = (
-            "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/plain; charset=utf-8\r\n"
-            f"Content-Length: {len(body)}\r\n"
-            "Connection: close\r\n\r\n"
-        )
-        writer.write(headers.encode("ascii") + body)
-        await writer.drain()
-    except (TimeoutError, asyncio.IncompleteReadError, asyncio.LimitOverrunError, ConnectionError):
-        # A readiness request must have complete headers and stay within the read limit.
-        pass
-    finally:
-        writer.close()
+    addresses = {
+        protocol: parse_address(listeners.get(protocol), f"listeners.{protocol}")
+        for protocol in ("http", "ssh")
+    }
+    upstream = parse_address(config.get("http_upstream"), "http_upstream")
+    return addresses, upstream
 
 
 async def handle_ssh(_reader, writer):
@@ -56,12 +43,12 @@ async def handle_ssh(_reader, writer):
     writer.close()
 
 
-async def serve(addresses):
+async def serve(addresses, upstream):
     shutdown = asyncio.Event()
     asyncio.get_running_loop().add_signal_handler(signal.SIGTERM, shutdown.set)
 
     async with AsyncExitStack() as stack:
-        handlers = {"http": handle_http, "ssh": handle_ssh}
+        handlers = {"http": partial(handle_http, upstream=upstream), "ssh": handle_ssh}
         servers = []
         for protocol, handler in handlers.items():
             host, port = addresses[protocol]
@@ -81,7 +68,7 @@ def main():
     args = parser.parse_args()
 
     try:
-        asyncio.run(serve(load_listeners(args.config)))
+        asyncio.run(serve(*load_config(args.config)))
     except (OSError, ValueError) as error:
         parser.exit(1, f"Proxy startup failed: {error}\n")
     except KeyboardInterrupt:

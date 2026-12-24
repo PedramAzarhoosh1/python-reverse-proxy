@@ -24,6 +24,28 @@ class BackendHandler(FixtureHandler):
 
 
 class FrontendHandler(FixtureHandler):
+    def do_POST(self):
+        if self.path != "/echo":
+            self.send_error(404)
+            return
+
+        length = self.headers.get("Content-Length")
+        if length is None or not length.isascii() or not length.isdecimal():
+            self.send_error(400, "A valid Content-Length is required")
+            return
+
+        size = int(length)
+        if size > 1024 * 1024:
+            self.send_error(413, "Echo payload exceeds 1 MiB")
+            return
+
+        body = self.rfile.read(size)
+        if len(body) != size:
+            self.send_error(400, "Incomplete request body")
+            return
+
+        self.send_body(201, "application/octet-stream", body)
+
     def do_GET(self):
         try:
             with urlopen(self.server.backend_url, timeout=3) as response:
